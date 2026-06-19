@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.chroma/
+chroma_db/
+models/
+.env
