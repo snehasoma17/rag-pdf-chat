@@ -1,166 +1,279 @@
-import streamlit as st
+"""
+RAG PDF & Image Chat - Ask questions about your documents and images.
+Uses LangChain + Ollama (llama3.2 / llava) + ChromaDB + Streamlit.
+"""
+
+import base64
+import os
 import tempfile
-import pymupdf4llm
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_ollama import ChatOllama, OllamaEmbeddings
+import streamlit as st
 from langchain_chroma import Chroma
+from langchain_core.documents import Document
+from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-# -----------------------------------
+# ─────────────────────────────────────────────────────────────────
 # Page Configuration
-# -----------------------------------
+# ─────────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="Local RAG PDF Chat",
-    page_icon="📄",
-    layout="wide"
+    page_title="RAG PDF & Image Chat",
+    page_icon="🧠",
+    layout="wide",
 )
 
-st.title("📄 Local RAG PDF Chat")
+# ─────────────────────────────────────────────────────────────────
+# Custom CSS
+# ─────────────────────────────────────────────────────────────────
+st.markdown(
+    """
+    <style>
+    .stApp { background-color: #0f1117; }
+    .source-box {
+        background: #1e1e2e;
+        border-left: 4px solid #7c3aed;
+        border-radius: 6px;
+        padding: 10px 14px;
+        margin-bottom: 8px;
+        font-size: 0.85rem;
+    }
+    .badge-pdf  { background:#1e40af; color:#fff; border-radius:4px; padding:2px 8px; font-size:0.75rem; }
+    .badge-img  { background:#065f46; color:#fff; border-radius:4px; padding:2px 8px; font-size:0.75rem; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-# -----------------------------------
+# ─────────────────────────────────────────────────────────────────
 # Session State
-# -----------------------------------
+# ─────────────────────────────────────────────────────────────────
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "vectorstore" not in st.session_state:
+    st.session_state.vectorstore = None
+if "processed_files" not in st.session_state:
+    st.session_state.processed_files = []
 
-# -----------------------------------
-# Load Ollama Models
-# -----------------------------------
-llm = ChatOllama(
-    model="llama3.2:latest",
-    temperature=0
-)
+# ─────────────────────────────────────────────────────────────────
+# Models & Constants
+# ─────────────────────────────────────────────────────────────────
+CHAT_MODEL = "llama3.2:latest"
+VISION_MODEL = "llava:latest"
+EMBED_MODEL = "nomic-embed-text"
+CHROMA_DIR = "./chroma_db"
 
-embeddings = OllamaEmbeddings(
-    model="nomic-embed-text"
-)
+embeddings = OllamaEmbeddings(model=EMBED_MODEL)
+llm = ChatOllama(model=CHAT_MODEL, temperature=0)
+llm_vision = ChatOllama(model=VISION_MODEL, temperature=0)
 
-# -----------------------------------
-# Upload PDF
-# -----------------------------------
-uploaded_file = st.file_uploader(
-    "Upload PDF",
-    type=["pdf"]
-)
 
-if uploaded_file:
+# ─────────────────────────────────────────────────────────────────
+# Helper: Describe an image using LLaVA
+# ─────────────────────────────────────────────────────────────────
+def describe_image(image_bytes: bytes) -> str:
+    """Send image to LLaVA and get a detailed textual description."""
+    encoded = base64.b64encode(image_bytes).decode("utf-8")
+    prompt = (
+        "You are an expert image analyst. Describe everything you see in this image "
+        "in thorough detail — text, charts, diagrams, objects, colours, and any "
+        "data or information visible. Provide enough detail so a person who cannot "
+        "see the image can answer questions about it."
+    )
+    response = llm_vision.invoke(
+        [
+            {
+                "type": "human",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{encoded}"},
+                    },
+                ],
+            }
+        ]
+    )
+    return response.content
+
+
+# ─────────────────────────────────────────────────────────────────
+# Helper: Process PDF
+# ─────────────────────────────────────────────────────────────────
+def process_pdf(file_bytes: bytes, filename: str) -> list:
+    """Extract text from PDF and return chunked Documents."""
+    import pymupdf4llm
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+        tmp.write(file_bytes)
+        tmp_path = tmp.name
 
     try:
+        markdown_text = pymupdf4llm.to_markdown(tmp_path)
+    finally:
+        os.unlink(tmp_path)
 
-        # Save PDF temporarily
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=".pdf"
-        ) as tmp_file:
+    splitter = RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=100)
+    chunks = splitter.split_text(markdown_text)
 
-            tmp_file.write(
-                uploaded_file.read()
+    return [
+        Document(
+            page_content=chunk,
+            metadata={"source": filename, "type": "pdf"},
+        )
+        for chunk in chunks
+    ]
+
+
+# ─────────────────────────────────────────────────────────────────
+# Helper: Process Image
+# ─────────────────────────────────────────────────────────────────
+def process_image(file_bytes: bytes, filename: str) -> list:
+    """Describe image via LLaVA and return as Documents."""
+    with st.spinner(f"🔍 Analysing image `{filename}` with LLaVA…"):
+        description = describe_image(file_bytes)
+
+    splitter = RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=100)
+    chunks = splitter.split_text(description)
+
+    return [
+        Document(
+            page_content=chunk,
+            metadata={"source": filename, "type": "image"},
+        )
+        for chunk in chunks
+    ]
+
+
+# ─────────────────────────────────────────────────────────────────
+# Helper: Load or create Vectorstore
+# ─────────────────────────────────────────────────────────────────
+def get_vectorstore() -> Chroma:
+    if st.session_state.vectorstore is None:
+        st.session_state.vectorstore = Chroma(
+            embedding_function=embeddings,
+            persist_directory=CHROMA_DIR,
+        )
+    return st.session_state.vectorstore
+
+
+# ─────────────────────────────────────────────────────────────────
+# UI — Sidebar
+# ─────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.title("🧠 RAG Chat")
+    st.markdown("Upload **PDFs** and/or **images**, process them, then ask questions.")
+    st.markdown("---")
+
+    uploaded_files = st.file_uploader(
+        "Upload files",
+        type=["pdf", "png", "jpg", "jpeg"],
+        accept_multiple_files=True,
+    )
+
+    process_btn = st.button("⚙️ Process Documents", use_container_width=True)
+    clear_btn = st.button("🗑️ Clear Database", use_container_width=True)
+
+    if st.session_state.processed_files:
+        st.markdown("### ✅ Processed Files")
+        for f in st.session_state.processed_files:
+            badge = "badge-pdf" if f["type"] == "pdf" else "badge-img"
+            label = "PDF" if f["type"] == "pdf" else "IMG"
+            st.markdown(
+                f'<span class="{badge}">{label}</span>&nbsp;{f["name"]}',
+                unsafe_allow_html=True,
             )
 
-            pdf_path = tmp_file.name
+# ─────────────────────────────────────────────────────────────────
+# Clear database
+# ─────────────────────────────────────────────────────────────────
+if clear_btn:
+    import shutil
 
-        # -----------------------------------
-        # Extract Text
-        # -----------------------------------
-        markdown_text = pymupdf4llm.to_markdown(
-            pdf_path
-        )
+    if os.path.exists(CHROMA_DIR):
+        shutil.rmtree(CHROMA_DIR)
+    st.session_state.vectorstore = None
+    st.session_state.processed_files = []
+    st.session_state.messages = []
+    st.success("Database cleared!")
+    st.rerun()
 
-        st.success(
-            "PDF extracted successfully!"
-        )
+# ─────────────────────────────────────────────────────────────────
+# Process uploaded files
+# ─────────────────────────────────────────────────────────────────
+if process_btn:
+    if not uploaded_files:
+        st.sidebar.warning("Please upload at least one file first.")
+    else:
+        vs = get_vectorstore()
+        all_docs = []
+        already_processed = {f["name"] for f in st.session_state.processed_files}
 
-        # -----------------------------------
-        # Chunking
-        # -----------------------------------
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=700,
-            chunk_overlap=100
-        )
+        for uploaded_file in uploaded_files:
+            if uploaded_file.name in already_processed:
+                st.sidebar.info(f"`{uploaded_file.name}` already processed — skipping.")
+                continue
 
-        chunks = splitter.split_text(
-            markdown_text
-        )
+            file_bytes = uploaded_file.read()
+            ext = uploaded_file.name.rsplit(".", 1)[-1].lower()
 
-        st.info(
-            f"Created {len(chunks)} chunks"
-        )
+            if ext == "pdf":
+                with st.spinner(f"📄 Processing PDF `{uploaded_file.name}`…"):
+                    docs = process_pdf(file_bytes, uploaded_file.name)
+                file_type = "pdf"
+            else:
+                docs = process_image(file_bytes, uploaded_file.name)
+                file_type = "image"
 
-        # -----------------------------------
-        # Embeddings + Chroma
-        # -----------------------------------
-        vectorstore = Chroma.from_texts(
-            texts=chunks,
-            embedding=embeddings,
-            persist_directory="./chroma_db"
-        )
-
-        retriever = vectorstore.as_retriever(
-            search_kwargs={"k": 4}
-        )
-
-        st.success(
-            "Embeddings stored in ChromaDB"
-        )
-
-        # -----------------------------------
-        # Display Chat History
-        # -----------------------------------
-        for message in st.session_state.messages:
-
-            with st.chat_message(
-                message["role"]
-            ):
-                st.markdown(
-                    message["content"]
-                )
-
-        # -----------------------------------
-        # Question Input
-        # -----------------------------------
-        question = st.chat_input(
-            "Ask something about the document..."
-        )
-
-        if question:
-
-            # Show user message
-            st.session_state.messages.append(
-                {
-                    "role": "user",
-                    "content": question
-                }
+            all_docs.extend(docs)
+            st.session_state.processed_files.append(
+                {"name": uploaded_file.name, "type": file_type}
             )
 
-            with st.chat_message("user"):
-                st.markdown(question)
-
-            # -----------------------------------
-            # Retrieve Relevant Chunks
-            # -----------------------------------
-            docs = retriever.invoke(
-                question
+        if all_docs:
+            with st.spinner("💾 Indexing into ChromaDB…"):
+                vs.add_documents(all_docs)
+            st.sidebar.success(
+                f"✅ Indexed {len(all_docs)} chunks from {len(uploaded_files)} file(s)!"
             )
+        st.rerun()
 
-            context = "\n\n".join(
-                [
-                    doc.page_content
-                    for doc in docs
-                ]
-            )
+# ─────────────────────────────────────────────────────────────────
+# Main Chat Interface
+# ─────────────────────────────────────────────────────────────────
+st.title("🧠 RAG PDF & Image Chat")
+st.caption("Powered by LangChain · Ollama · ChromaDB · Streamlit")
 
-            # -----------------------------------
-            # Prompt
-            # -----------------------------------
-            prompt = f"""
-You are a document assistant.
+if not st.session_state.processed_files:
+    st.info(
+        "👈 **Upload files in the sidebar and click 'Process Documents'** to get started.\n\n"
+        "Supported types: **PDF**, **PNG**, **JPG**, **JPEG**"
+    )
+else:
+    # Display chat history
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
 
-Answer ONLY from the provided context.
+    # Chat input
+    question = st.chat_input("Ask a question about your documents or images…")
 
-If the answer is not available,
-reply:
+    if question:
+        st.session_state.messages.append({"role": "user", "content": question})
+        with st.chat_message("user"):
+            st.markdown(question)
 
-'I could not find this information in the uploaded document.'
+        vs = get_vectorstore()
+        retriever = vs.as_retriever(search_kwargs={"k": 5})
+
+        with st.spinner("🔎 Retrieving relevant context…"):
+            docs = retriever.invoke(question)
+
+        context = "\n\n".join(doc.page_content for doc in docs)
+
+        prompt = f"""You are a helpful document assistant.
+Answer the question using ONLY the context provided below.
+If the answer is not in the context, say:
+"I could not find this information in the uploaded documents or images."
 
 Context:
 {context}
@@ -168,58 +281,28 @@ Context:
 Question:
 {question}
 
-Answer:
-"""
+Answer:"""
 
-            # -----------------------------------
-            # Generate Answer
-            # -----------------------------------
-            with st.spinner(
-                "Thinking..."
-            ):
+        with st.spinner("🤖 Generating answer…"):
+            response = llm.invoke(prompt)
+            answer = response.content
 
-                response = llm.invoke(
-                    prompt
+        st.session_state.messages.append({"role": "assistant", "content": answer})
+        with st.chat_message("assistant"):
+            st.markdown(answer)
+
+        # Show sources
+        with st.expander("📚 Retrieved Sources"):
+            for i, doc in enumerate(docs, 1):
+                src = doc.metadata.get("source", "unknown")
+                typ = doc.metadata.get("type", "unknown")
+                badge_class = "badge-pdf" if typ == "pdf" else "badge-img"
+                badge_label = "PDF" if typ == "pdf" else "IMAGE"
+                st.markdown(
+                    f'<div class="source-box">'
+                    f'<b>Source {i}</b>&nbsp;<span class="{badge_class}">{badge_label}</span>'
+                    f"&nbsp;<code>{src}</code>"
+                    f"<br/><br/>{doc.page_content[:600]}…"
+                    f"</div>",
+                    unsafe_allow_html=True,
                 )
-
-                answer = response.content
-
-            # Save assistant message
-            st.session_state.messages.append(
-                {
-                    "role": "assistant",
-                    "content": answer
-                }
-            )
-
-            # Display assistant response
-            with st.chat_message(
-                "assistant"
-            ):
-                st.markdown(answer)
-
-            # -----------------------------------
-            # Sources
-            # -----------------------------------
-            with st.expander(
-                "📚 Retrieved Sources"
-            ):
-
-                for i, doc in enumerate(
-                    docs,
-                    start=1
-                ):
-
-                    st.markdown(
-                        f"### Source {i}"
-                    )
-
-                    st.write(
-                        doc.page_content[:1000]
-                    )
-
-    except Exception as e:
-
-        st.error(
-            f"Error: {str(e)}"
-        )
