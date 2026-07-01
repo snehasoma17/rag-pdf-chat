@@ -1,6 +1,6 @@
 """
 RAG PDF & Image Chat - Ask questions about your documents and images.
-Uses LangChain + Ollama (llama3.2 / llava) + ChromaDB + Streamlit.
+Uses LangChain + Google Gemini + ChromaDB + Streamlit.
 """
 
 import base64
@@ -10,7 +10,7 @@ import tempfile
 import streamlit as st
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
-from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 # ─────────────────────────────────────────────────────────────────
@@ -55,23 +55,43 @@ if "processed_files" not in st.session_state:
     st.session_state.processed_files = []
 
 # ─────────────────────────────────────────────────────────────────
-# Models & Constants
+# API Key & Models
 # ─────────────────────────────────────────────────────────────────
-CHAT_MODEL = "llama3.2:latest"
-VISION_MODEL = "llava:latest"
-EMBED_MODEL = "nomic-embed-text"
+GOOGLE_API_KEY = st.secrets.get("GOOGLE_API_KEY", os.environ.get("GOOGLE_API_KEY", ""))
+
+if not GOOGLE_API_KEY:
+    st.error(
+        "🔑 **Google API Key not found.**\n\n"
+        "- **Local**: Add `GOOGLE_API_KEY = '...'` to `.streamlit/secrets.toml`\n"
+        "- **Deployed**: Add it in the Streamlit Cloud app settings under *Secrets*."
+    )
+    st.stop()
+
+CHAT_MODEL = "gemini-1.5-flash"
+EMBED_MODEL = "models/embedding-001"
 CHROMA_DIR = "./chroma_db"
 
-embeddings = OllamaEmbeddings(model=EMBED_MODEL)
-llm = ChatOllama(model=CHAT_MODEL, temperature=0)
-llm_vision = ChatOllama(model=VISION_MODEL, temperature=0)
+embeddings = GoogleGenerativeAIEmbeddings(
+    model=EMBED_MODEL,
+    google_api_key=GOOGLE_API_KEY,
+)
+llm = ChatGoogleGenerativeAI(
+    model=CHAT_MODEL,
+    temperature=0,
+    google_api_key=GOOGLE_API_KEY,
+)
+llm_vision = ChatGoogleGenerativeAI(
+    model=CHAT_MODEL,  # gemini-1.5-flash is natively multimodal
+    temperature=0,
+    google_api_key=GOOGLE_API_KEY,
+)
 
 
 # ─────────────────────────────────────────────────────────────────
-# Helper: Describe an image using LLaVA
+# Helper: Describe an image using Gemini Vision
 # ─────────────────────────────────────────────────────────────────
 def describe_image(image_bytes: bytes) -> str:
-    """Send image to LLaVA and get a detailed textual description."""
+    """Send image to Gemini Vision and get a detailed textual description."""
     encoded = base64.b64encode(image_bytes).decode("utf-8")
     prompt = (
         "You are an expert image analyst. Describe everything you see in this image "
@@ -128,8 +148,8 @@ def process_pdf(file_bytes: bytes, filename: str) -> list:
 # Helper: Process Image
 # ─────────────────────────────────────────────────────────────────
 def process_image(file_bytes: bytes, filename: str) -> list:
-    """Describe image via LLaVA and return as Documents."""
-    with st.spinner(f"🔍 Analysing image `{filename}` with LLaVA…"):
+    """Describe image via Gemini Vision and return as Documents."""
+    with st.spinner(f"🔍 Analysing image `{filename}` with Gemini Vision…"):
         description = describe_image(file_bytes)
 
     splitter = RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=100)
@@ -241,7 +261,7 @@ if process_btn:
 # Main Chat Interface
 # ─────────────────────────────────────────────────────────────────
 st.title("🧠 RAG PDF & Image Chat")
-st.caption("Powered by LangChain · Ollama · ChromaDB · Streamlit")
+st.caption("Powered by LangChain · Google Gemini · ChromaDB · Streamlit")
 
 if not st.session_state.processed_files:
     st.info(
